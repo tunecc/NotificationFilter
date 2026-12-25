@@ -25,15 +25,23 @@ typedef void (*NFWithdrawByRecordIDFunction)(id dataProvider, NSString *recordID
 typedef void (*NFWithdrawByPublisherBulletinIDFunction)(id dataProvider, NSString *publisherBulletinID);
 typedef void (^NFBooleanCompletionBlock)(BOOL value);
 typedef void (^NFBooleanErrorCompletionBlock)(BOOL value, NSError *error);
+typedef void (^NFBulletinCollectionCompletionBlock)(id bulletins);
 static void NFAttemptDeleteFilteredBulletin(id server,
                                             id bulletin,
                                             NFNotificationRecord *record,
                                             NFMatchResult *result);
 static void NFClearTransientBlockedCaches(void);
 static void NFPerformSyncOrInlineOnBBServerQueue(dispatch_block_t block);
+static void NFPerformAsyncOrInlineOnBBServerQueue(dispatch_block_t block);
+static BOOL NFDataProviderSupportsAsyncBulletinFetch(id dataProvider);
+static void NFFetchBulletinsFromDataProvider(id dataProvider,
+                                             NSUInteger count,
+                                             NFBulletinCollectionCompletionBlock completion);
+static NSArray<NSDictionary *> *NFNotificationHistoryEntriesFromBulletins(id bulletins, NSString *bundleIdentifier);
 static void NFReplaceNotificationHistoryMirrorEntriesForBundleIdentifier(NSString *bundleIdentifier,
                                                                          NSArray<NSDictionary *> *entries);
 static void NFPersistNotificationHistoryMirrorEntriesLocked(void);
+static NSArray<NSDictionary *> *NFNotificationHistoryMirrorEntriesForBundleIdentifier(NSString *bundleIdentifier, NSUInteger limit);
 
 static NSDictionary *NFCopyPreferencesSnapshot(void) {
     __block NSDictionary *snapshot = nil;
@@ -416,6 +424,90 @@ static void NFRememberNotificationHistoryDataProvider(id dataProvider) {
     });
 }
 
+static NSArray<NSDictionary *> *NFNotificationHistoryEntriesFromBulletins(id bulletins, NSString *bundleIdentifier) {
+    NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
+    id collection = ([bulletins isKindOfClass:[NSSet class]] || [bulletins isKindOfClass:[NSArray class]]) ? bulletins : nil;
+    for (id bulletin in collection) {
+        NFNotificationRecord *record = [NFNotificationRecord recordFromBulletin:bulletin];
+        if (record.bundleIdentifier.length == 0) {
+            record.bundleIdentifier = bundleIdentifier;
+        }
+        NSDictionary *entry = NFNotificationHistoryDictionaryFromRecord(record);
+        if (entry) {
+            [entries addObject:entry];
+        }
+    }
+    return NFSortedNotificationHistoryEntriesFromDictionaryEntries(entries);
+}
+
+static BOOL NFDataProviderSupportsAsyncBulletinFetch(id dataProvider) {
+    return dataProvider != nil &&
+           [dataProvider respondsToSelector:NSSelectorFromString(@"bulletinsWithRequestParameters:lastCleared:completion:")];
+}
+
+static id NFMakeBulletinRequestParameters(NSUInteger maximumCount, NSString *sectionIdentifier) {
+    Class parametersClass = objc_getClass("BBBulletinRequestParameters");
+    if (!parametersClass) {
+        return nil;
+    }
+    SEL selector = NSSelectorFromString(@"requestParametersForDestination:withSinceDate:maximumCount:enabledSectionIDs:");
+    if (![parametersClass respondsToSelector:selector]) {
+        return nil;
+    }
+    // iOS 18.4：工厂方法断言 IsSingleListTypeDestination(destination)，只接受单个列表目的地 2
+    //（通知中心），传 ~0ULL 会抛 NSInternalInconsistencyException；最大条数与旧接口保持一致。
+    static const unsigned long long NFBulletinListDestinationNotificationCenter = 2ULL;
+    // 与 SpringBoard 自身调用保持一致：必须带上目标 sectionID，否则 dataProvider 返回空集合。
+    NSSet *enabledSectionIDs = sectionIdentifier.length > 0 ? [NSSet setWithObject:sectionIdentifier] : nil;
+    NSDate *sinceDate = [NSDate dateWithTimeIntervalSinceNow:-7 * 24 * 60 * 60];
+    return ((id (*)(id, SEL, unsigned long long, id, long long, id))objc_msgSend)(parametersClass,
+                                                                                selector,
+                                                                                NFBulletinListDestinationNotificationCenter,
+                                                                                sinceDate,
+                                                                                (long long)maximumCount,
+                                                                                enabledSectionIDs);
+}
+
+static void NFFetchBulletinsFromDataProvider(id dataProvider,
+                                             NSUInteger count,
+                                             NFBulletinCollectionCompletionBlock completion) {
+    if (!dataProvider || !completion) {
+        return;
+    }
+
+    SEL asyncSelector = NSSelectorFromString(@"bulletinsWithRequestParameters:lastCleared:completion:");
+    if ([dataProvider respondsToSelector:asyncSelector]) {
+        NSString *sectionIdentifier = NFNormalizedStringValue(NFCallObject(dataProvider, @"sectionIdentifier"));
+        if (sectionIdentifier.length == 0) {
+            sectionIdentifier = NFNormalizedStringValue(NFCallObject(dataProvider, @"sectionID"));
+        }
+        id parameters = NFMakeBulletinRequestParameters(count, sectionIdentifier);
+        NFBulletinCollectionCompletionBlock copiedCompletion = [completion copy];
+        NFPerformAsyncOrInlineOnBBServerQueue(^{
+            // iOS 18.4 的 completion 只传一个参数（NSSet），声明成两个参数会读取到垃圾寄存器导致崩溃。
+            id completionBlock = [^(id first) {
+                id bulletins = nil;
+                if ([first isKindOfClass:[NSSet class]] || [first isKindOfClass:[NSArray class]]) {
+                    bulletins = first;
+                }
+                copiedCompletion(bulletins);
+            } copy];
+            ((void (*)(id, SEL, id, id, id))objc_msgSend)(dataProvider, asyncSelector, parameters, nil, completionBlock);
+        });
+        return;
+    }
+
+    SEL legacySelector = NSSelectorFromString(@"bulletinsFilteredBy:count:lastCleared:");
+    if ([dataProvider respondsToSelector:legacySelector]) {
+        id bulletins = ((id (*)(id, SEL, NSUInteger, NSUInteger, id))objc_msgSend)(dataProvider, legacySelector, 0, count, nil);
+        if ([bulletins isKindOfClass:[NSSet class]] || [bulletins isKindOfClass:[NSArray class]]) {
+            completion(bulletins);
+            return;
+        }
+    }
+    completion(nil);
+}
+
 static void NFPrimeNotificationHistoryForDataProvider(id dataProvider) {
     NSString *bundleIdentifier = NFNormalizedStringValue(NFCallObject(dataProvider, @"sectionIdentifier"));
     if (bundleIdentifier.length == 0) {
@@ -426,6 +518,21 @@ static void NFPrimeNotificationHistoryForDataProvider(id dataProvider) {
     }
 
     @try {
+        if (NFDataProviderSupportsAsyncBulletinFetch(dataProvider)) {
+            NFFetchBulletinsFromDataProvider(dataProvider, 200, ^(id bulletins) {
+                if (!bulletins) {
+                    return;
+                }
+                NSArray<NSDictionary *> *entries = NFNotificationHistoryEntriesFromBulletins(bulletins, bundleIdentifier);
+                // 部分 section（如 Clock 计时器）的 dataProvider 实时拉取恒为空，不能清空镜像里已追踪的条目。
+                if (entries.count == 0 && NFNotificationHistoryMirrorEntriesForBundleIdentifier(bundleIdentifier, 1).count > 0) {
+                    return;
+                }
+                NFReplaceNotificationHistoryMirrorEntriesForBundleIdentifier(bundleIdentifier, entries);
+            });
+            return;
+        }
+
         NSSet *bulletins = nil;
         if ([dataProvider respondsToSelector:@selector(bulletinsFilteredBy:count:lastCleared:)]) {
             bulletins = ((id (*)(id, SEL, NSUInteger, NSUInteger, id))objc_msgSend)(dataProvider,
@@ -438,20 +545,8 @@ static void NFPrimeNotificationHistoryForDataProvider(id dataProvider) {
             return;
         }
 
-        NSMutableArray<NSDictionary *> *entries = [NSMutableArray arrayWithCapacity:bulletins.count];
-        for (id bulletin in bulletins) {
-            NFNotificationRecord *record = [NFNotificationRecord recordFromBulletin:bulletin];
-            if (record.bundleIdentifier.length == 0) {
-                record.bundleIdentifier = bundleIdentifier;
-            }
-            NSDictionary *entry = NFNotificationHistoryDictionaryFromRecord(record);
-            if (entry) {
-                [entries addObject:entry];
-            }
-        }
-
-        NFReplaceNotificationHistoryMirrorEntriesForBundleIdentifier(bundleIdentifier,
-                                                                     NFSortedNotificationHistoryEntriesFromDictionaryEntries(entries));
+        NSArray<NSDictionary *> *sortedEntries = NFNotificationHistoryEntriesFromBulletins(bulletins, bundleIdentifier);
+        NFReplaceNotificationHistoryMirrorEntriesForBundleIdentifier(bundleIdentifier, sortedEntries);
     } @catch (NSException *exception) {
         // Silently fail if notification history priming fails - this is non-critical functionality
     }
@@ -463,12 +558,15 @@ static void NFRememberNotificationHistoryDataProviderForSectionFromServer(id ser
     }
 
     @try {
-        SEL selector = NSSelectorFromString(@"dataProviderForSectionID:");
-        if (![server respondsToSelector:selector]) {
-            return;
-        }
-
-        id dataProvider = ((id (*)(id, SEL, id))objc_msgSend)(server, selector, sectionIdentifier);
+        __block id dataProvider = nil;
+        // iOS 18.4 起 dataProviderForSectionID: 带 BBServer 队列断言，必须在该队列上调用。
+        NFPerformSyncOrInlineOnBBServerQueue(^{
+            SEL selector = NSSelectorFromString(@"dataProviderForSectionID:");
+            if (![server respondsToSelector:selector]) {
+                return;
+            }
+            dataProvider = ((id (*)(id, SEL, id))objc_msgSend)(server, selector, sectionIdentifier);
+        });
         if (dataProvider) {
             NFRememberNotificationHistoryDataProvider(dataProvider);
             NFPrimeNotificationHistoryForDataProvider(dataProvider);
@@ -549,8 +647,8 @@ static NSArray<NSDictionary *> *NFNotificationHistoryLiveEntriesForBundleIdentif
     __block NSArray<NSDictionary *> *resultEntries = nil;
 
     @try {
+        __block id dataProvider = nil;
         NFPerformSyncOrInlineOnBBServerQueue(^{
-            __block id dataProvider = nil;
             dispatch_sync(NFNotificationHistoryQueue, ^{
                 dataProvider = NFNotificationHistoryDataProviders[bundleIdentifier];
             });
@@ -560,13 +658,49 @@ static NSArray<NSDictionary *> *NFNotificationHistoryLiveEntriesForBundleIdentif
                     dataProvider = NFNotificationHistoryDataProviders[bundleIdentifier];
                 });
             }
-            if (!dataProvider) {
-                return;
+        });
+        if (!dataProvider) {
+            return nil;
+        }
+
+        NSUInteger count = limit > 0 ? limit : 200;
+
+        if (NFDataProviderSupportsAsyncBulletinFetch(dataProvider)) {
+            // 异步接口的 completion 可能回到 BBServer 队列；当前已在 BBServer 队列时不能阻塞等待。
+            if (dispatch_get_specific(NFBBServerQueueSpecificKey) == NFBBServerQueueSpecificKey) {
+                return nil;
             }
 
+            dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+            __block NSArray<NSDictionary *> *sortedEntries = nil;
+            NFFetchBulletinsFromDataProvider(dataProvider, count, ^(id bulletins) {
+                if (bulletins) {
+                    sortedEntries = NFNotificationHistoryEntriesFromBulletins(bulletins, bundleIdentifier);
+                }
+                dispatch_semaphore_signal(semaphore);
+            });
+            if (dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC))) != 0) {
+                return nil;
+            }
+            if (!sortedEntries) {
+                return nil;
+            }
+            // 实时拉取为空但镜像里有已追踪条目时（例如 Clock 计时器通知不通过该接口返回），回退镜像。
+            if (sortedEntries.count == 0 && NFNotificationHistoryMirrorEntriesForBundleIdentifier(bundleIdentifier, 1).count > 0) {
+                return nil;
+            }
+
+            NFReplaceNotificationHistoryMirrorEntriesForBundleIdentifier(bundleIdentifier, sortedEntries);
+            if (limit > 0 && sortedEntries.count > limit) {
+                sortedEntries = [sortedEntries subarrayWithRange:NSMakeRange(0, limit)];
+            }
+            resultEntries = sortedEntries;
+            return resultEntries;
+        }
+
+        NFPerformSyncOrInlineOnBBServerQueue(^{
             NSSet *bulletins = nil;
             if ([dataProvider respondsToSelector:@selector(bulletinsFilteredBy:count:lastCleared:)]) {
-                NSUInteger count = limit > 0 ? limit : 200;
                 bulletins = ((id (*)(id, SEL, NSUInteger, NSUInteger, id))objc_msgSend)(dataProvider,
                                                                                          @selector(bulletinsFilteredBy:count:lastCleared:),
                                                                                          0,
@@ -577,19 +711,7 @@ static NSArray<NSDictionary *> *NFNotificationHistoryLiveEntriesForBundleIdentif
                 return;
             }
 
-            NSMutableArray<NSDictionary *> *entries = [NSMutableArray arrayWithCapacity:bulletins.count];
-            for (id bulletin in bulletins) {
-                NFNotificationRecord *record = [NFNotificationRecord recordFromBulletin:bulletin];
-                if (record.bundleIdentifier.length == 0) {
-                    record.bundleIdentifier = bundleIdentifier;
-                }
-                NSDictionary *entry = NFNotificationHistoryDictionaryFromRecord(record);
-                if (entry) {
-                    [entries addObject:entry];
-                }
-            }
-
-            NSArray<NSDictionary *> *sortedEntries = NFSortedNotificationHistoryEntriesFromDictionaryEntries(entries);
+            NSArray<NSDictionary *> *sortedEntries = NFNotificationHistoryEntriesFromBulletins(bulletins, bundleIdentifier);
             NFReplaceNotificationHistoryMirrorEntriesForBundleIdentifier(bundleIdentifier, sortedEntries);
             if (limit > 0 && sortedEntries.count > limit) {
                 sortedEntries = [sortedEntries subarrayWithRange:NSMakeRange(0, limit)];
@@ -644,14 +766,16 @@ static void NFProcessNotificationHistoryRefreshRequestForAllApps(NSString *reque
     });
 
     NSMutableArray<NSDictionary *> *allEntries = [NSMutableArray array];
+    NSMutableArray<NSString *> *liveBundleIdentifiers = [NSMutableArray array];
     __block BOOL anyLive = NO;
 
     for (NSString *sectionIdentifier in bundleIdentifiers) {
         @try {
             NSArray<NSDictionary *> *sectionEntries = NFNotificationHistoryLiveEntriesForBundleIdentifier(sectionIdentifier, limit);
-            if (sectionEntries.count > 0) {
-                [allEntries addObjectsFromArray:sectionEntries];
+            if (sectionEntries) {
                 anyLive = YES;
+                [liveBundleIdentifiers addObject:sectionIdentifier];
+                [allEntries addObjectsFromArray:sectionEntries];
             }
         } @catch (NSException *exception) {
             // 单个 section 失败不影响其余应用的历史刷新。
@@ -659,12 +783,13 @@ static void NFProcessNotificationHistoryRefreshRequestForAllApps(NSString *reque
     }
 
     NSString *source = anyLive ? NFNotificationHistorySourceLive : NFNotificationHistorySourceMirror;
-    if (allEntries.count > 0) {
+    if (anyLive) {
         dispatch_sync(NFNotificationHistoryQueue, ^{
             NSMutableArray<NSString *> *keysToRemove = [NSMutableArray array];
             [NFNotificationHistoryEntriesByKey enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSDictionary *entry, BOOL *stop) {
                 NSString *entryBundleIdentifier = [entry[NFLogBundleIdentifierKey] isKindOfClass:[NSString class]] ? entry[NFLogBundleIdentifierKey] : @"";
-                if ([bundleIdentifiers containsObject:entryBundleIdentifier]) {
+                // 仅替换本次实时取到数据的 section；回退镜像的 section（如 Clock）保留已追踪条目。
+                if ([liveBundleIdentifiers containsObject:entryBundleIdentifier]) {
                     [keysToRemove addObject:key];
                 }
             }];
@@ -1073,17 +1198,24 @@ static id NFFilterBulletinRequests(id server,
 
 static dispatch_queue_t NFBBServerQueue(void) {
     static dispatch_queue_t cachedQueue = NULL;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        __unsafe_unretained dispatch_queue_t *queuePointer = (__unsafe_unretained dispatch_queue_t *)dlsym(RTLD_DEFAULT, "__BBServerQueue");
-        if (queuePointer) {
-            cachedQueue = *queuePointer;
-            dispatch_queue_set_specific(cachedQueue,
-                                        NFBBServerQueueSpecificKey,
-                                        NFBBServerQueueSpecificKey,
-                                        NULL);
-        }
-    });
+    if (cachedQueue) {
+        return cachedQueue;
+    }
+
+    __unsafe_unretained dispatch_queue_t *queuePointer = (__unsafe_unretained dispatch_queue_t *)dlsym(RTLD_DEFAULT, "__BBServerQueue");
+    if (!queuePointer) {
+        return NULL;
+    }
+    dispatch_queue_t queue = *queuePointer;
+    if (!queue) {
+        // __BBServerQueue 在 BBServer 初始化前可能仍为 NULL，不能永久缓存空值。
+        return NULL;
+    }
+    dispatch_queue_set_specific(queue,
+                                NFBBServerQueueSpecificKey,
+                                NFBBServerQueueSpecificKey,
+                                NULL);
+    cachedQueue = queue;
     return cachedQueue;
 }
 
@@ -1100,6 +1232,21 @@ static void NFPerformSyncOrInlineOnBBServerQueue(dispatch_block_t block) {
     }
 
     dispatch_sync(queue, block);
+}
+
+static void NFPerformAsyncOrInlineOnBBServerQueue(dispatch_block_t block) {
+    dispatch_queue_t queue = NFBBServerQueue();
+    if (!queue) {
+        block();
+        return;
+    }
+
+    if (dispatch_get_specific(NFBBServerQueueSpecificKey) == NFBBServerQueueSpecificKey) {
+        block();
+        return;
+    }
+
+    dispatch_async(queue, block);
 }
 
 static void NFAttemptDeleteFilteredBulletin(id server,
@@ -1228,18 +1375,6 @@ static void NFAttemptDeleteFilteredBulletin(id server,
 
 %hook BBServer
 
-- (void)_addDataProvider:(id)dataProvider sortSectionsNow:(BOOL)sortSections {
-    @try {
-        if (dataProvider) {
-            NFRememberNotificationHistoryDataProvider(dataProvider);
-            NFPrimeNotificationHistoryForDataProvider(dataProvider);
-        }
-    } @catch (NSException *exception) {
-        // Silently fail if notification history tracking fails - this is non-critical functionality
-    }
-    %orig;
-}
-
 - (void)publishBulletinRequest:(id)request destinations:(unsigned long long)destinations {
     NFNotificationRecord *record = [NFNotificationRecord recordFromNotificationRequest:request];
     NFMatchResult *result = NFEvaluateRecord(record);
@@ -1314,6 +1449,54 @@ static void NFAttemptDeleteFilteredBulletin(id server,
         %orig;
     }
 }
+
+%end
+
+%end
+
+%group NFDataProviderRegistrationHooks
+
+%hook BBServer
+
+- (void)dpManager:(id)manager addDataProvider:(id)dataProvider withSectionInfo:(id)sectionInfo {
+    @try {
+        if (dataProvider) {
+            NFRememberNotificationHistoryDataProvider(dataProvider);
+            NFPrimeNotificationHistoryForDataProvider(dataProvider);
+        }
+    } @catch (NSException *exception) {
+        // Silently fail if notification history tracking fails - this is non-critical functionality
+    }
+    %orig;
+}
+
+%end
+
+%end
+
+%group NFLegacyDataProviderRegistrationHooks
+
+%hook BBServer
+
+- (void)_addDataProvider:(id)dataProvider sortSectionsNow:(BOOL)sortSections {
+    @try {
+        if (dataProvider) {
+            NFRememberNotificationHistoryDataProvider(dataProvider);
+            NFPrimeNotificationHistoryForDataProvider(dataProvider);
+        }
+    } @catch (NSException *exception) {
+        // Silently fail if notification history tracking fails - this is non-critical functionality
+    }
+    %orig;
+}
+
+%end
+
+%end
+
+%group NFLegacyPublishHooks
+
+%hook BBServer
 
 - (void)publishBulletin:(id)bulletin destinations:(unsigned long long)destinations alwaysToLockScreen:(BOOL)alwaysToLockScreen {
     NFNotificationRecord *record = [NFNotificationRecord recordFromBulletin:bulletin];
@@ -1468,8 +1651,19 @@ static void NFAttemptDeleteFilteredBulletin(id server,
             %init(NFDispatcherHooks);
         }
 
-        if (objc_getClass("BBServer")) {
+        Class bbServerClass = objc_getClass("BBServer");
+        if (bbServerClass) {
             %init(NFBulletinHooks);
+            // iOS 18.4 新增的数据提供者注册回调；旧版仍走 _addDataProvider:sortSectionsNow:。
+            if (class_getInstanceMethod(bbServerClass, NSSelectorFromString(@"dpManager:addDataProvider:withSectionInfo:"))) {
+                %init(NFDataProviderRegistrationHooks);
+            }
+            if (class_getInstanceMethod(bbServerClass, NSSelectorFromString(@"_addDataProvider:sortSectionsNow:"))) {
+                %init(NFLegacyDataProviderRegistrationHooks);
+            }
+            if (class_getInstanceMethod(bbServerClass, NSSelectorFromString(@"publishBulletin:destinations:alwaysToLockScreen:"))) {
+                %init(NFLegacyPublishHooks);
+            }
         }
         if (objc_getClass("BBObserver")) {
             %init(NFObserverHooks);

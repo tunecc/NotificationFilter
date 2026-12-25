@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.4.2 - 2026-12-25
+
+### iOS 18 适配
+
+- 适配 iOS 18.4 SpringBoard / BulletinBoard 通知架构变化：新增门控的 `BBServer -dpManager:addDataProvider:withSectionInfo:` hook 捕获已注册的 dataProvider 并预热通知历史；旧版 `-_addDataProvider:sortSectionsNow:` hook 仅在方法存在时安装
+- 适配 iOS 18 异步通知拉取接口：`BBDataProvider` 的 `-bulletinsFilteredBy:count:lastCleared:` 已被移除，改为通过 `BBBulletinRequestParameters` 调用 `-bulletinsWithRequestParameters:lastCleared:completion:`（`publisherDestination` 仅接受 2，`enabledSectionIDs` 必须包含目标 sectionID，completion 只传一个 NSSet 参数）；历史预热、单应用扫描与全局扫描均支持新接口，旧版系统继续使用原同步接口
+- 实时拉取结果为空但镜像中已有该应用条目时回退镜像，避免 Clock 计时器等不通过该接口返回的 section 在扫描时丢失已追踪记录
+- 修复 `dataProviderForSectionID:` 在 iOS 18.4 的 BBServer 队列断言问题：相关调用统一经 BBServer 队列执行，避免非队列调用触发 `_dispatch_assert_queue_fail` 导致 SpringBoard 崩溃
+- 已移除的 `BBServer -publishBulletin:destinations:alwaysToLockScreen:` 不再安装 hook，避免向 BBServer 注入无效方法
+- 修复 `NFBBServerQueue()` 在 `__BBServerQueue` 首次为空时永久缓存空值的问题
+
+### 问题修复
+
+- 修复全局扫描在全部 section 实时拉取成功但结果为空时未清理镜像、来源误标为 mirror 且保留陈旧通知记录的问题
+
 ## v1.4.1 - 2026-09-21
 
 ### 功能新增
