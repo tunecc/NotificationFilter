@@ -1,5 +1,11 @@
 MODULE_CACHE_DIR = $(THEOS_OBJ_DIR)/ModuleCache.noindex
 
+ifeq ($(THEOS_PACKAGE_SCHEME),roothide)
+ARCHS = arm64e
+else
+ARCHS = arm64 arm64e
+endif
+
 include $(THEOS_MAKE_PATH)/common.mk
 
 BUNDLE_NAME = NotificationFilterPrefs
